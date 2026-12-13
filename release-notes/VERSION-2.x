@@ -8,6 +8,10 @@ Modules:
 === Releases ===
 ------------------------------------------------------------------------
 
+2.23.1 (12-Dec-2026)
+
+No changes since 2.23.0
+
 2.23.0 (07-Nov-2026)
 
 #76: Missing milliseconds, when serializing Java 8 date-time if they are zeros (Add
