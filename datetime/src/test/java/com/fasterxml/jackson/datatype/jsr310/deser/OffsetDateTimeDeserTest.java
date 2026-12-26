@@ -70,6 +70,22 @@ public class OffsetDateTimeDeserTest
     private final ObjectMapper MAPPER = newMapper();
 
     @Test
+    public void testAdjustAcrossSpringTransition() throws Exception
+    {
+        ObjectMapper mapper = newMapper().setTimeZone(TimeZone.getTimeZone("America/New_York"));
+        assertEquals(OffsetDateTime.parse("2024-03-09T23:30:00-05:00"),
+                mapper.readValue("\"2024-03-10T04:30:00Z\"", OffsetDateTime.class));
+    }
+
+    @Test
+    public void testAdjustDuringAutumnOverlap() throws Exception
+    {
+        ObjectMapper mapper = newMapper().setTimeZone(TimeZone.getTimeZone("America/New_York"));
+        assertEquals(OffsetDateTime.parse("2024-11-03T01:30:00-05:00"),
+                mapper.readValue("\"2024-11-03T01:30:00-05:00\"", OffsetDateTime.class));
+    }
+
+    @Test
     public void testDeserializationAsFloat01WithoutTimeZone() throws Exception
     {
         OffsetDateTime date = OffsetDateTime.ofInstant(Instant.ofEpochSecond(0L), Z1);
@@ -862,12 +878,12 @@ public class OffsetDateTimeDeserTest
 
     private static ZoneOffset getDefaultOffset(OffsetDateTime date)
     {
-        return ZoneId.systemDefault().getRules().getOffset(date.toLocalDateTime());
+        return getOffset(date, ZoneId.systemDefault());
     }
 
     private static ZoneOffset getOffset(OffsetDateTime date, ZoneId zone)
     {
-        return zone.getRules().getOffset(date.toLocalDateTime());
+        return date.atZoneSameInstant(zone).getOffset();
     }
 
     private static String offsetWithoutColon(String string){

@@ -779,11 +779,11 @@ public class TestOffsetDateTimeSerialization extends ModuleTestBase
 
     private static ZoneOffset getDefaultOffset(OffsetDateTime date)
     {
-        return ZoneId.systemDefault().getRules().getOffset(date.toLocalDateTime());
+        return getOffset(date, ZoneId.systemDefault());
     }
 
     private static ZoneOffset getOffset(OffsetDateTime date, ZoneId zone)
     {
-        return zone.getRules().getOffset(date.toLocalDateTime());
+        return date.atZoneSameInstant(zone).getOffset();
     }
 }
