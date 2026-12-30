@@ -1,5 +1,6 @@
 package com.fasterxml.jackson.datatype.jsr310.deser;
 
+import java.io.IOException;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
@@ -11,16 +12,18 @@ import java.util.regex.Matcher;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.OptBoolean;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
-
-import com.fasterxml.jackson.annotation.JsonFormat;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
-import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.type.LogicalType;
 import com.fasterxml.jackson.datatype.jsr310.DecimalUtils;
 import com.fasterxml.jackson.datatype.jsr310.MockObjectConfiguration;
 import com.fasterxml.jackson.datatype.jsr310.ModuleTestBase;
@@ -87,6 +90,161 @@ public class InstantDeserTest extends ModuleTestBase
 
     private final ObjectMapper MAPPER = newMapper();
     private final ObjectReader READER = MAPPER.readerFor(Instant.class);
+
+    static class StrictInstant {
+        @JsonFormat(lenient = OptBoolean.FALSE)
+        public Instant value;
+    }
+
+    static class StrictInstantWithPattern {
+        @JsonFormat(lenient = OptBoolean.FALSE, pattern = CUSTOM_PATTERN, timezone = "UTC")
+        public Instant value;
+    }
+
+    static class NumericInstant {
+        @JsonFormat(lenient = OptBoolean.FALSE, shape = JsonFormat.Shape.NUMBER)
+        public Instant value;
+    }
+
+    // [modules-java8#217]
+    @Test
+    public void testStrictInstantRejectsNumbers() throws Exception {
+        ObjectReader reader = MAPPER.readerFor(StrictInstant.class);
+        assertThrows(MismatchedInputException.class, () -> reader.readValue(a2q("{'value':1}")));
+        assertThrows(MismatchedInputException.class, () -> reader.readValue(a2q("{'value':1.5}")));
+        assertThrows(MismatchedInputException.class, () -> reader
+                .with(DeserializationFeature.UNWRAP_SINGLE_VALUE_ARRAYS)
+                .readValue(a2q("{'value':[1]}")));
+        StrictInstant parsed = reader.readValue(a2q("{'value':'1970-01-01T00:00:00Z'}"));
+        assertEquals(Instant.EPOCH, parsed.value);
+    }
+
+    @Test
+    public void testStrictInstantWithFormat() throws Exception {
+        assertThrows(MismatchedInputException.class,
+                () -> MAPPER.readValue(a2q("{'value':1}"), StrictInstantWithPattern.class));
+        assertEquals(Instant.ofEpochSecond(1),
+                MAPPER.readValue(a2q("{'value':1}"), NumericInstant.class).value);
+        assertEquals(Instant.ofEpochMilli(1500),
+                MAPPER.readValue(a2q("{'value':1.5}"), NumericInstant.class).value);
+    }
+
+    @Test
+    public void testStrictPatternKeepsEmptyStringHandling() throws Exception {
+        assertNull(MAPPER.readValue(a2q("{'value':''}"), StrictInstantWithPattern.class).value);
+        assertNull(MAPPER.readValue(a2q("{'value':'  '}"), StrictInstantWithPattern.class).value);
+    }
+
+    private static class CustomInstantDeserializer extends InstantDeserializer<Instant> {
+        private static final long serialVersionUID = 1L;
+
+        CustomInstantDeserializer(InstantDeserializer<Instant> base, Boolean lenient) {
+            super(base, lenient, FORMATTER, null, null, null);
+        }
+
+        @Override
+        protected InstantDeserializer<Instant> withLeniency(Boolean lenient) {
+            return new CustomInstantDeserializer(this, lenient);
+        }
+
+        @Override
+        protected Instant _fromString(JsonParser p, DeserializationContext ctxt, String text) {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        protected Instant _deserializeFromArray(JsonParser p, DeserializationContext ctxt)
+                throws IOException {
+            p.skipChildren();
+            return Instant.EPOCH;
+        }
+    }
+
+    @Test
+    public void testCustomDeserializerWithFormatOverrides() throws Exception {
+        InstantDeserializer<Instant> custom =
+                new CustomInstantDeserializer(InstantDeserializer.INSTANT, true);
+        ObjectMapper mapper = newMapper()
+                .registerModule(new SimpleModule().addDeserializer(Instant.class, custom));
+        String json = a2q("{'value':'2001-02-03T04:05:06Z'}");
+        assertEquals(Instant.EPOCH, mapper.readValue(json, Wrapper.class).value);
+        assertEquals(Instant.EPOCH, mapper.readValue(json, NumericInstant.class).value);
+        assertEquals(Instant.EPOCH,
+                mapper.readValue(a2q("{'value':['custom']}"), StrictInstant.class).value);
+        assertEquals(Instant.ofEpochSecond(1),
+                mapper.readValue(a2q("{'value':1}"), NumericInstant.class).value);
+        assertThrows(MismatchedInputException.class,
+                () -> mapper.readValue(a2q("{'value':1}"), StrictInstant.class));
+
+        ObjectMapper integers = mapper.copy();
+        integers.configOverride(Instant.class)
+                .setFormat(JsonFormat.Value.forShape(JsonFormat.Shape.NUMBER_INT)
+                        .withLenient(false));
+        assertEquals(Instant.EPOCH, integers.readValue(q("2001-02-03T04:05:06Z"), Instant.class));
+        assertEquals(Instant.ofEpochSecond(1), integers.readValue("1", Instant.class));
+        assertThrows(MismatchedInputException.class,
+                () -> integers.readValue("1.5", Instant.class));
+    }
+
+    @Test
+    public void testStrictInstantWhenUpdating() throws Exception {
+        ObjectMapper mapper = newMapper();
+        mapper.configOverride(Instant.class).setFormat(JsonFormat.Value.forLeniency(false));
+        ObjectReader reader = mapper.readerForUpdating(Instant.EPOCH);
+        assertThrows(MismatchedInputException.class, () -> reader.readValue("1"));
+        assertThrows(MismatchedInputException.class, () -> reader.readValue("1.5"));
+        assertThrows(MismatchedInputException.class, () -> reader
+                .with(DeserializationFeature.UNWRAP_SINGLE_VALUE_ARRAYS).readValue("[1]"));
+        assertThrows(MismatchedInputException.class, () -> mapper.updateValue(Instant.EPOCH, 1));
+    }
+
+    @Test
+    public void testInstantNumericCoercion() throws Exception {
+        ObjectMapper mapper = newMapper();
+        mapper.coercionConfigFor(LogicalType.DateTime)
+                .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                .setCoercion(CoercionInputShape.Float, CoercionAction.Fail);
+        mapper.coercionConfigFor(Instant.class)
+                .setCoercion(CoercionInputShape.Float, CoercionAction.TryConvert);
+
+        assertThrows(MismatchedInputException.class, () -> mapper.readValue("1", Instant.class));
+        assertThrows(MismatchedInputException.class,
+                () -> mapper.readValue("1.5", OffsetDateTime.class));
+        assertEquals(Instant.ofEpochMilli(1500), mapper.readValue("1.5", Instant.class));
+        // TryConvert still follows the property's strict format.
+        assertThrows(MismatchedInputException.class,
+                () -> mapper.readValue(a2q("{'value':1.5}"), StrictInstant.class));
+    }
+
+    @Test
+    public void testStrictInstantAcceptsOnlyMatchingNumericShape() throws Exception {
+        ObjectMapper integers = newMapper();
+        integers.configOverride(Instant.class)
+                .setFormat(JsonFormat.Value.forShape(JsonFormat.Shape.NUMBER_INT)
+                        .withLenient(false));
+        assertEquals(Instant.ofEpochSecond(1), integers.readValue("1", Instant.class));
+        assertThrows(MismatchedInputException.class,
+                () -> integers.readValue("1.5", Instant.class));
+
+        ObjectMapper decimals = newMapper();
+        decimals.configOverride(Instant.class)
+                .setFormat(JsonFormat.Value.forShape(JsonFormat.Shape.NUMBER_FLOAT)
+                        .withLenient(false));
+        assertEquals(Instant.ofEpochMilli(1500), decimals.readValue("1.5", Instant.class));
+        assertThrows(MismatchedInputException.class, () -> decimals.readValue("1", Instant.class));
+    }
+
+    @Test
+    public void testInstantNumericCoercionToNullAndEmpty() throws Exception {
+        ObjectMapper mapper = newMapper();
+        mapper.coercionConfigFor(Instant.class)
+                .setCoercion(CoercionInputShape.Integer, CoercionAction.AsNull)
+                .setCoercion(CoercionInputShape.Float, CoercionAction.AsEmpty);
+        assertNull(mapper.readValue("1", Instant.class));
+        assertNull(mapper.readValue("1.5", Instant.class));
+        assertNull(mapper.readValue(a2q("{'value':1}"), StrictInstant.class).value);
+        assertNull(mapper.readValue(a2q("{'value':1.5}"), StrictInstant.class).value);
+    }
 
     /*
     /**********************************************************************

@@ -25,6 +25,8 @@ import com.fasterxml.jackson.core.util.JacksonFeatureSet;
 import com.fasterxml.jackson.databind.BeanProperty;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.datatype.jsr310.DecimalUtils;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeFeature;
 
@@ -54,7 +56,7 @@ import static com.fasterxml.jackson.core.json.JsonReadFeature.ALLOW_LEADING_PLUS
  * @since 2.2
  */
 public class InstantDeserializer<T extends Temporal>
-    extends JSR310DateTimeDeserializerBase<T>
+    extends JSR310DateTimeDeserializerBase<T> implements Cloneable
 {
     private static final long serialVersionUID = 1L;
 
@@ -167,6 +169,10 @@ public class InstantDeserializer<T extends Temporal>
      * @since 2.16
      */
     protected final boolean _alwaysAllowStringifiedDateTimestamps;
+
+    // Null for lenient input. A custom pattern may independently reset
+    // string leniency, so retain the numeric policy on the contextual copy.
+    private JsonFormat.Shape _strictNumericShape;
 
     /**
      * @since 2.16
@@ -338,10 +344,25 @@ public class InstantDeserializer<T extends Temporal>
             JsonFormat.Feature.READ_DATE_TIMESTAMPS_AS_NANOSECONDS);
         if (!Objects.equals(adjustToContextTZOverride, deser._adjustToContextTZOverride)
             || !Objects.equals(readTimestampsAsNanosOverride, deser._readTimestampsAsNanosOverride)) {
-            return new InstantDeserializer<>(deser, deser._isLenient, deser._formatter,
+            deser = new InstantDeserializer<>(deser, deser._isLenient, deser._formatter,
                 deser._shape, adjustToContextTZOverride, readTimestampsAsNanosOverride);
         }
+        if (Boolean.FALSE.equals(formatOverrides.getLenient())) {
+            return deser._withStrictNumericShape(formatOverrides.getShape());
+        }
         return deser;
+    }
+
+    @SuppressWarnings("unchecked")
+    private InstantDeserializer<T> _withStrictNumericShape(JsonFormat.Shape shape) {
+        // Preserve the registered subtype and never mutate a shared instance.
+        try {
+            InstantDeserializer<T> copy = (InstantDeserializer<T>) super.clone();
+            copy._strictNumericShape = shape;
+            return copy;
+        } catch (CloneNotSupportedException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -353,9 +374,8 @@ public class InstantDeserializer<T extends Temporal>
         switch (parser.currentTokenId())
         {
             case JsonTokenId.ID_NUMBER_FLOAT:
-                return _fromDecimal(context, parser.getDecimalValue());
             case JsonTokenId.ID_NUMBER_INT:
-                return _fromLong(context, parser.getLongValue());
+                return _fromNumber(parser, context);
             case JsonTokenId.ID_STRING:
                 return _fromString(parser, context, parser.getText());
             case JsonTokenId.ID_EMBEDDED_OBJECT:
@@ -376,6 +396,35 @@ public class InstantDeserializer<T extends Temporal>
         }
         return _handleUnexpectedToken(context, parser, JsonToken.VALUE_STRING,
                 JsonToken.VALUE_NUMBER_INT, JsonToken.VALUE_NUMBER_FLOAT);
+    }
+
+    @SuppressWarnings("unchecked")
+    private T _fromNumber(JsonParser p, DeserializationContext ctxt) throws IOException {
+        final boolean integer = p.hasToken(JsonToken.VALUE_NUMBER_INT);
+        final CoercionInputShape input = integer
+                ? CoercionInputShape.Integer : CoercionInputShape.Float;
+        final CoercionAction action = ctxt.findCoercionAction(logicalType(), handledType(), input);
+        switch (action) {
+        case Fail:
+            _checkCoercionFail(ctxt, action, handledType(), p.getNumberValue(),
+                    input + " value (" + p.getText() + ")");
+            break;
+        case AsNull:
+            return getNullValue(ctxt);
+        case AsEmpty:
+            return (T) getEmptyValue(ctxt);
+        default:
+        }
+        // TryConvert is also the default. A strict format only accepts a
+        // number if it requests the corresponding input shape.
+        final JsonFormat.Shape shape = integer
+                ? JsonFormat.Shape.NUMBER_INT : JsonFormat.Shape.NUMBER_FLOAT;
+        if (_strictNumericShape != null && _strictNumericShape != JsonFormat.Shape.NUMBER
+                && _strictNumericShape != shape) {
+            return _failForNotLenient(p, ctxt, JsonToken.VALUE_STRING);
+        }
+        return integer ? _fromLong(ctxt, p.getLongValue())
+                : _fromDecimal(ctxt, p.getDecimalValue());
     }
 
     protected boolean shouldAdjustToContextTimezone(DeserializationContext context) {
