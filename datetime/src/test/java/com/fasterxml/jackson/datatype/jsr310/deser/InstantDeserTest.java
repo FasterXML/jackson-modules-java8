@@ -148,6 +148,11 @@ public class InstantDeserTest extends ModuleTestBase
         }
 
         @Override
+        public Instant getNullValue(DeserializationContext ctxt) {
+            return Instant.EPOCH;
+        }
+
+        @Override
         protected Instant _fromString(JsonParser p, DeserializationContext ctxt, String text) {
             return Instant.EPOCH;
         }
@@ -155,6 +160,9 @@ public class InstantDeserTest extends ModuleTestBase
         @Override
         protected Instant _deserializeFromArray(JsonParser p, DeserializationContext ctxt)
                 throws IOException {
+            if (ctxt.isEnabled(DeserializationFeature.UNWRAP_SINGLE_VALUE_ARRAYS)) {
+                return super._deserializeFromArray(p, ctxt);
+            }
             p.skipChildren();
             return Instant.EPOCH;
         }
@@ -180,10 +188,19 @@ public class InstantDeserTest extends ModuleTestBase
         integers.configOverride(Instant.class)
                 .setFormat(JsonFormat.Value.forShape(JsonFormat.Shape.NUMBER_INT)
                         .withLenient(false));
+        assertEquals(Instant.EPOCH, integers.readValue("null", Instant.class));
         assertEquals(Instant.EPOCH, integers.readValue(q("2001-02-03T04:05:06Z"), Instant.class));
         assertEquals(Instant.ofEpochSecond(1), integers.readValue("1", Instant.class));
         assertThrows(MismatchedInputException.class,
                 () -> integers.readValue("1.5", Instant.class));
+
+        ObjectReader unwrapping = integers.readerFor(Instant.class)
+                .with(DeserializationFeature.UNWRAP_SINGLE_VALUE_ARRAYS);
+        assertEquals(Instant.ofEpochSecond(1), unwrapping.readValue("[1]"));
+        assertThrows(MismatchedInputException.class, () -> unwrapping.readValue("[1.5]"));
+        assertEquals(Instant.EPOCH, unwrapping.readValue(a2q("['custom']")));
+        assertThrows(MismatchedInputException.class,
+                () -> integers.readerForUpdating(Instant.EPOCH).readValue("1.5"));
     }
 
     @Test

@@ -25,8 +25,11 @@ import com.fasterxml.jackson.core.util.JacksonFeatureSet;
 import com.fasterxml.jackson.databind.BeanProperty;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
+import com.fasterxml.jackson.databind.deser.std.DelegatingDeserializer;
 import com.fasterxml.jackson.datatype.jsr310.DecimalUtils;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeFeature;
 
@@ -56,7 +59,7 @@ import static com.fasterxml.jackson.core.json.JsonReadFeature.ALLOW_LEADING_PLUS
  * @since 2.2
  */
 public class InstantDeserializer<T extends Temporal>
-    extends JSR310DateTimeDeserializerBase<T> implements Cloneable
+    extends JSR310DateTimeDeserializerBase<T>
 {
     private static final long serialVersionUID = 1L;
 
@@ -169,10 +172,6 @@ public class InstantDeserializer<T extends Temporal>
      * @since 2.16
      */
     protected final boolean _alwaysAllowStringifiedDateTimestamps;
-
-    // Null for lenient input. A custom pattern may independently reset
-    // string leniency, so retain the numeric policy on the contextual copy.
-    private JsonFormat.Shape _strictNumericShape;
 
     /**
      * @since 2.16
@@ -305,6 +304,13 @@ public class InstantDeserializer<T extends Temporal>
         _alwaysAllowStringifiedDateTimestamps = features.isEnabled(JavaTimeFeature.ALWAYS_ALLOW_STRINGIFIED_DATE_TIMESTAMPS);
     }
 
+    // A custom pattern may reset string leniency. Keep the requested numeric
+    // shape in the inherited final field, independent of the formatter.
+    private InstantDeserializer(InstantDeserializer<T> base, JsonFormat.Shape strictNumericShape) {
+        this(base, base._isLenient, base._formatter, strictNumericShape,
+                base._adjustToContextTZOverride, base._readTimestampsAsNanosOverride);
+    }
+
     /**
      * NOTE: {@code public} since 2.21
      */
@@ -331,6 +337,26 @@ public class InstantDeserializer<T extends Temporal>
         return new InstantDeserializer<>(this, features);
     }
 
+    @Override
+    public JsonDeserializer<?> createContextual(DeserializationContext ctxt,
+            BeanProperty property) throws JsonMappingException
+    {
+        final JsonFormat.Value format = findFormatOverrides(ctxt, property, handledType());
+        if (format == null) {
+            return this;
+        }
+        final JsonDeserializer<?> deser = _withFormatOverrides(ctxt, property, format);
+        final JsonFormat.Shape shape = format.getShape();
+        if (!Boolean.FALSE.equals(format.getLenient()) || shape == JsonFormat.Shape.NUMBER) {
+            return deser;
+        }
+        if (deser.getClass() == InstantDeserializer.class) {
+            return new InstantDeserializer<>((InstantDeserializer<?>) deser, shape);
+        }
+        // Keep the subclass's own deserialization methods and null handling.
+        return new StrictNumbers(deser, shape);
+    }
+
     @SuppressWarnings("unchecked")
     @Override // @since 2.12.1
     protected JSR310DateTimeDeserializerBase<?> _withFormatOverrides(DeserializationContext ctxt,
@@ -344,25 +370,10 @@ public class InstantDeserializer<T extends Temporal>
             JsonFormat.Feature.READ_DATE_TIMESTAMPS_AS_NANOSECONDS);
         if (!Objects.equals(adjustToContextTZOverride, deser._adjustToContextTZOverride)
             || !Objects.equals(readTimestampsAsNanosOverride, deser._readTimestampsAsNanosOverride)) {
-            deser = new InstantDeserializer<>(deser, deser._isLenient, deser._formatter,
+            return new InstantDeserializer<>(deser, deser._isLenient, deser._formatter,
                 deser._shape, adjustToContextTZOverride, readTimestampsAsNanosOverride);
         }
-        if (Boolean.FALSE.equals(formatOverrides.getLenient())) {
-            return deser._withStrictNumericShape(formatOverrides.getShape());
-        }
         return deser;
-    }
-
-    @SuppressWarnings("unchecked")
-    private InstantDeserializer<T> _withStrictNumericShape(JsonFormat.Shape shape) {
-        // Preserve the registered subtype and never mutate a shared instance.
-        try {
-            InstantDeserializer<T> copy = (InstantDeserializer<T>) super.clone();
-            copy._strictNumericShape = shape;
-            return copy;
-        } catch (CloneNotSupportedException e) {
-            throw new IllegalStateException(e);
-        }
     }
 
     @SuppressWarnings("unchecked")
@@ -419,12 +430,20 @@ public class InstantDeserializer<T extends Temporal>
         // number if it requests the corresponding input shape.
         final JsonFormat.Shape shape = integer
                 ? JsonFormat.Shape.NUMBER_INT : JsonFormat.Shape.NUMBER_FLOAT;
-        if (_strictNumericShape != null && _strictNumericShape != JsonFormat.Shape.NUMBER
-                && _strictNumericShape != shape) {
+        final JsonFormat.Shape strictShape = _strictNumericShape(ctxt);
+        if (strictShape != null && strictShape != shape) {
             return _failForNotLenient(p, ctxt, JsonToken.VALUE_STRING);
         }
         return integer ? _fromLong(ctxt, p.getLongValue())
                 : _fromDecimal(ctxt, p.getDecimalValue());
+    }
+
+    private JsonFormat.Shape _strictNumericShape(DeserializationContext ctxt) {
+        if (getClass() == InstantDeserializer.class) {
+            return _shape;
+        }
+        final StrictNumbers rules = (StrictNumbers) ctxt.getAttribute(StrictNumbers.class);
+        return (rules != null && rules.getDelegatee() == this) ? rules._strictNumericShape : null;
     }
 
     protected boolean shouldAdjustToContextTimezone(DeserializationContext context) {
@@ -625,6 +644,42 @@ public class InstantDeserializer<T extends Temporal>
             return matcher.replaceFirst(match.substring(0, 3) + ':' + match.substring(3));
         }
         return text;
+    }
+
+    private static final class StrictNumbers extends DelegatingDeserializer
+    {
+        private static final long serialVersionUID = 1L;
+        private final JsonFormat.Shape _strictNumericShape;
+
+        StrictNumbers(JsonDeserializer<?> delegate, JsonFormat.Shape shape) {
+            super(delegate);
+            _strictNumericShape = shape;
+        }
+
+        @Override
+        protected JsonDeserializer<?> newDelegatingInstance(JsonDeserializer<?> delegate) {
+            return new StrictNumbers(delegate, _strictNumericShape);
+        }
+
+        @Override
+        public Object deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+            return deserialize(p, ctxt, null);
+        }
+
+        @Override
+        public Object deserialize(JsonParser p, DeserializationContext ctxt, Object intoValue)
+                throws IOException {
+            // Unwrapping an array can re-enter the delegate. Keep the shape local
+            // to this read, even if the delegate itself is shared across properties.
+            final Object previous = ctxt.getAttribute(StrictNumbers.class);
+            ctxt.setAttribute(StrictNumbers.class, this);
+            try {
+                return (intoValue == null) ? super.deserialize(p, ctxt)
+                        : super.deserialize(p, ctxt, intoValue);
+            } finally {
+                ctxt.setAttribute(StrictNumbers.class, previous);
+            }
+        }
     }
 
     public static class FromIntegerArguments // since 2.8.3
